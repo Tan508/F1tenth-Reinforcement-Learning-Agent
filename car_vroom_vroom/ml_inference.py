@@ -12,7 +12,6 @@ import numpy as np
 import torch
 from stable_baselines3 import PPO
 import os
-from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 
 
 class MLInferenceNode(Node):
@@ -68,20 +67,12 @@ class MLInferenceNode(Node):
         self.last_scan = None
         self.last_odom = None
         
-        # QoS for LaserScan (sensor data QoS)
-        sensor_qos = QoSProfile(
-            reliability=QoSReliabilityPolicy.BEST_EFFORT,
-            history=QoSHistoryPolicy.KEEP_LAST,
-            depth=10,
-            durability=QoSDurabilityPolicy.VOLATILE,
-        )
-        
-        # Create subscribers
+        # Create subscribers (using default QoS: RELIABLE, KEEP_LAST, depth=10, VOLATILE)
         self.scan_sub = self.create_subscription(
             LaserScan,
             scan_topic,
             self.scan_callback,
-            sensor_qos
+            10
         )
         
         self.odom_sub = self.create_subscription(
