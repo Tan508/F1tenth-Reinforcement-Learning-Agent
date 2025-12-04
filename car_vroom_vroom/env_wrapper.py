@@ -13,10 +13,10 @@ class F1TenthEnvWrapper(gym.Env):
     - Proper observation and action spaces
     - Reward shaping for training
     - State normalization
-    - Episode termination on time limit
+    - Episode termination on time limit (default 5 mins)
     """
     
-    def __init__(self, map_path: str, map_ext: str = '.png', num_agents: int = 1, waypoints_path: Optional[str] = None, max_episode_seconds: float = 300.0, sim_dt: float = 0.01, max_speed: float = 5.0, track_width: float = 3.0):
+    def __init__(self, map_path: str, map_ext: str = '.png', num_agents: int = 1, waypoints_path: Optional[str] = None, max_episode_seconds: float = 300.0, sim_dt: float = 0.01, max_speed: float = 5.0, min_speed: float = 0.0, track_width: float = 3.0):
         """
         Initialize the F1Tenth environment wrapper.
         
@@ -28,6 +28,7 @@ class F1TenthEnvWrapper(gym.Env):
             max_episode_seconds: Time limit for an episode in seconds (default: 300.0 = 5 minutes)
             sim_dt: Assumed simulator step in seconds used for time accumulation
             max_speed: Maximum speed in m/s (default: 5.0)
+            min_speed: Minimum speed in m/s (default: 0.0)
             track_width: Estimated track width in meters (default: 3.0) for centering reward calculation
         """
         super().__init__()
@@ -42,14 +43,15 @@ class F1TenthEnvWrapper(gym.Env):
         self.sim_dt = float(sim_dt)
         self.step_count = 0
         self.max_speed = float(max_speed)
+        self.min_speed = float(min_speed)
         self.track_width = float(track_width)
         self.center_threshold = 0.2 * self.track_width  # 20% of track width from center
         
         # Action space: [steering_angle, speed]
         # Steering: -0.4189 to 0.4189 radians (-24 to 24 degrees)
-        # Speed: 0.0 to max_speed m/s
+        # Speed: min_speed to max_speed m/s
         self.action_space = gym.spaces.Box(
-            low=np.array([-0.4189, 0.0]),
+            low=np.array([-0.4189, self.min_speed]),
             high=np.array([0.4189, self.max_speed]),
             dtype=np.float32
         )
@@ -139,27 +141,120 @@ class F1TenthEnvWrapper(gym.Env):
     
     def _compute_centerline_progress(self, x: float, y: float) -> float:
         """
-        Compute progress along centerline by finding closest waypoint and using cumulative distance.
+        Compute progress along centerline by finding the closest segment and interpolating.
+        This is more stable than just using the closest waypoint.
         
         Returns:
-            Cumulative distance along centerline (or waypoint index if distances unavailable)
+            Cumulative distance along centerline (or x-coordinate if no waypoints)
         """
-        if self.waypoints is None or len(self.waypoints) == 0:
+        if self.waypoints is None or len(self.waypoints) < 2:
             # Fallback to x-coordinate if no waypoints
             return x
         
-        # Find closest waypoint
+        if self.waypoint_distances is None:
+            # Fallback to x-coordinate if distances not available
+            return x
+        
         car_pos = np.array([x, y])
+        n_waypoints = len(self.waypoints)
+        
+        # Find closest waypoint
+        distances_to_waypoints = np.linalg.norm(self.waypoints - car_pos, axis=1)
+        closest_idx = np.argmin(distances_to_waypoints)
+        
+        # Check neighboring segments to find which one we're closest to
+        prev_idx = (closest_idx - 1) % n_waypoints
+        next_idx = (closest_idx + 1) % n_waypoints
+        
+        # Calculate progress by projecting onto the closest segment
+        best_progress = None
+        min_dist_sq = float('inf')
+        
+        # Check the two segments adjacent to closest waypoint
+        for idx1, idx2 in [(prev_idx, closest_idx), (closest_idx, next_idx)]:
+            p1 = self.waypoints[idx1]
+            p2 = self.waypoints[idx2]
+            segment_vec = p2 - p1
+            segment_len_sq = np.dot(segment_vec, segment_vec)
+            
+            if segment_len_sq < 1e-6:
+                continue  # Skip zero-length segments
+            
+            # Project car position onto segment
+            car_vec = car_pos - p1
+            t = np.clip(np.dot(car_vec, segment_vec) / segment_len_sq, 0.0, 1.0)
+            proj_point = p1 + t * segment_vec
+            
+            # Distance from car to projected point
+            dist_sq = np.sum((car_pos - proj_point) ** 2)
+            
+            if dist_sq < min_dist_sq:
+                min_dist_sq = dist_sq
+                # Interpolate progress along this segment
+                progress1 = self.waypoint_distances[idx1] if idx1 < len(self.waypoint_distances) else 0.0
+                progress2 = self.waypoint_distances[idx2] if idx2 < len(self.waypoint_distances) else progress1
+                best_progress = progress1 + t * (progress2 - progress1)
+        
+        if best_progress is None:
+            # Fallback to closest waypoint's progress
+            best_progress = self.waypoint_distances[closest_idx] if closest_idx < len(self.waypoint_distances) else 0.0
+        
+        return float(best_progress)
+    
+    def _compute_distance_to_centerline(self, x: float, y: float) -> float:
+        """
+        Compute perpendicular distance from car to centerline.
+        Returns positive distance in meters (0 = on centerline, positive = off centerline).
+        
+        Returns:
+            Distance from car to centerline in meters, or 0.0 if no waypoints available
+        """
+        if self.waypoints is None or len(self.waypoints) < 2:
+            return 0.0
+        
+        car_pos = np.array([x, y])
+        
+        # Find the two closest waypoints to form a line segment
         distances = np.linalg.norm(self.waypoints - car_pos, axis=1)
         closest_idx = np.argmin(distances)
         
-        # Use cumulative distance if available, otherwise use index
-        if self.waypoint_distances is not None:
-            progress = self.waypoint_distances[closest_idx]
-        else:
-            progress = float(closest_idx)
+        # Check neighboring waypoints to find the segment we're closest to
+        n_waypoints = len(self.waypoints)
+        prev_idx = (closest_idx - 1) % n_waypoints
+        next_idx = (closest_idx + 1) % n_waypoints
         
-        return progress
+        # Compute distance to each segment
+        segments = [
+            (prev_idx, closest_idx),
+            (closest_idx, next_idx)
+        ]
+        
+        min_dist = float('inf')
+        for idx1, idx2 in segments:
+            p1 = self.waypoints[idx1]
+            p2 = self.waypoints[idx2]
+            
+            # Vector from p1 to p2
+            segment_vec = p2 - p1
+            segment_len_sq = np.dot(segment_vec, segment_vec)
+            
+            if segment_len_sq < 1e-6:  # Segment is too short
+                # Just use point-to-point distance
+                dist = np.linalg.norm(car_pos - p1)
+            else:
+                # Vector from p1 to car
+                car_vec = car_pos - p1
+                
+                # Project car position onto segment
+                t = np.clip(np.dot(car_vec, segment_vec) / segment_len_sq, 0.0, 1.0)
+                proj_point = p1 + t * segment_vec
+                
+                # Perpendicular distance from car to segment
+                dist = np.linalg.norm(car_pos - proj_point)
+            
+            min_dist = min(min_dist, dist)
+        
+        return float(min_dist)
         
     def reset(self, poses: Optional[np.ndarray] = None) -> np.ndarray:
         """Reset the environment."""
@@ -172,18 +267,31 @@ class F1TenthEnvWrapper(gym.Env):
                 poses = np.array([[0.0, 0.0, 0.0]])
         
         obs, _, done, info = self.env.reset(poses)
-        # Initialize prev_progress from actual starting position
+        # Initialize prev_progress and prev position from actual starting position
+        x = obs['poses_x'][0] if 'poses_x' in obs else 0.0
+        y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
+        self.prev_x = x
+        self.prev_y = y
         if self.use_centerline_progress:
-            x = obs['poses_x'][0] if 'poses_x' in obs else 0.0
-            y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
             self.prev_progress = self._compute_centerline_progress(x, y)
         else:
-            self.prev_progress = obs['poses_x'][0] if 'poses_x' in obs else 0.0
+            self.prev_progress = x
         self.step_count = 0
         self.prev_steer = 0.0
         self.prev_prev_steer = 0.0  # Track steering history for oscillation detection
         self.episode_reward = 0.0
         self.episode_start_time = 0.0
+        # Track cumulative reward components for episode breakdown
+        self.episode_reward_components = {
+            'progress': 0.0,
+            'speed': 0.0,
+            'safety': 0.0,
+            'center': 0.0,
+            'turning': 0.0,
+            'smooth': 0.0,
+            'crash': 0.0,
+            'total': 0.0
+        }
         # Reset episode done flag
         self._episode_done = False
         self._last_obs = None
@@ -195,41 +303,41 @@ class F1TenthEnvWrapper(gym.Env):
     
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
         """Take a step in the environment."""
-        # If already done (from previous step), don't take another step
-        # This prevents the environment from continuing after a crash
         if hasattr(self, '_episode_done') and self._episode_done:
-            # Return the last observation with done=True to signal reset needed
             return self._last_obs, 0.0, True, self._last_info
         
         action = np.clip(action, self.action_space.low, self.action_space.high)
         
         obs, original_reward, done, info = self.env.step(np.array([action]))
         
-        # Time accumulation
         self.step_count += 1
         elapsed = self.step_count * self.sim_dt
         time_limit_reached = elapsed >= self.max_episode_seconds
         
-        # Normalize observation
         normalized_obs = self._normalize_obs(obs['scans'][0])
         
-        # Compute shaped reward and components
         shaped_reward, reward_components = self._compute_reward(original_reward, obs, done, info, action)
         
-        # Add crash penalty if crashed
         crash_penalty = 0.0
         min_distance = np.min(obs['scans'][0])
         crashed = bool(done and (original_reward < 0 or min_distance < 0.3))
         if crashed:
-            crash_penalty = -10000.0  # Very large penalty for crashing
+            crash_penalty = -35000.0
             shaped_reward += crash_penalty
             reward_components['crash'] = crash_penalty
-            reward_components['total'] = shaped_reward  # Update total to include crash penalty
+            reward_components['total'] = shaped_reward
         else:
             reward_components['crash'] = 0.0
         
-        # Track episode reward
         self.episode_reward += shaped_reward
+        self.episode_reward_components['progress'] += reward_components['progress']
+        self.episode_reward_components['speed'] += reward_components['speed']
+        self.episode_reward_components['safety'] += reward_components['safety']
+        self.episode_reward_components['center'] += reward_components['center']
+        self.episode_reward_components['turning'] += reward_components['turning']
+        self.episode_reward_components['smooth'] += reward_components['smooth']
+        self.episode_reward_components['crash'] += reward_components.get('crash', 0.0)
+        self.episode_reward_components['total'] += reward_components['total']
         
         # Store reward components in info for logging
         info = dict(info or {})
@@ -243,28 +351,28 @@ class F1TenthEnvWrapper(gym.Env):
         self._episode_done = final_done
         
         if final_done:
-            # Create new info dict, preserving reward_components
             info = dict(info or {})
-            info['reward_components'] = reward_components  # Always include latest reward components
+            info['reward_components'] = reward_components
+            info['episode_reward_components'] = self.episode_reward_components.copy()
             info['episode_reward'] = self.episode_reward
             info['episode_duration'] = elapsed
             info['crashed'] = crashed
             info['time_limit_reached'] = time_limit_reached and not crashed
             self._last_info = info
             
-            # Print episode statistics with reward breakdown
             crash_status = "CRASHED" if crashed else "TIME LIMIT"
             time_before_crash = elapsed if crashed else "N/A"
-            print(f"[Episode End] Total Reward: {self.episode_reward:.2f}, Duration: {elapsed:.2f}s, Status: {crash_status}")
-            print(f"  Reward breakdown: Progress={reward_components['progress']:.3f}, "
-                  f"Speed={reward_components['speed']:.3f}, "
-                  f"Safety={reward_components['safety']:.3f}, "
-                  f"Center={reward_components['center']:.3f}, "
-                  f"Smooth={reward_components['smooth']:.3f}, "
-                  f"Crash={reward_components.get('crash', 0.0):.3f}, "
-                  f"Total={reward_components['total']:.3f}")
+            steps_in_episode = self.step_count
+            print(f"[Episode End] Total Reward: {self.episode_reward:.2f}, Duration: {elapsed:.2f}s, Steps: {steps_in_episode}, Status: {crash_status}")
+            print(f"  Reward breakdown (cumulative): Progress={self.episode_reward_components['progress']:.3f}, "
+                  f"Speed={self.episode_reward_components['speed']:.3f}, "
+                  f"Safety={self.episode_reward_components['safety']:.3f}, "
+                  f"Center={self.episode_reward_components['center']:.3f}, "
+                  f"Turning={self.episode_reward_components['turning']:.3f}, "
+                  f"Smooth={self.episode_reward_components['smooth']:.3f}, "
+                  f"Crash={self.episode_reward_components['crash']:.3f}, "
+                  f"Total={self.episode_reward_components['total']:.3f}")
         
-        # Store last observation for potential repeat calls after done
         self._last_obs = normalized_obs
         
         return normalized_obs, shaped_reward, final_done, info
@@ -276,164 +384,133 @@ class F1TenthEnvWrapper(gym.Env):
     
     def _compute_reward(self, original_reward: float, obs: Dict, done: bool, info: Dict, action: np.ndarray) -> float:
         """
-        Reward components:
-        - Progress: centerline-based progress (if waypoints provided) or x-axis delta, with higher weight
-        - Speed reward
-        - Safety from lidar clearance
-        - Centering: penalize left/right lidar imbalance
-        - Smoothness: penalize steering magnitude and change
-        
-        Note: No crash penalty applied - reward is computed normally even on crash steps.
-        The crash is signaled by done=True, not by a penalty reward.
+        Reward components (no hard-coded track widths):
+        - Progress: forward movement reward
+        - Speed: reward for maintaining speed
+        - Safety: penalize being closer than 0.2m to walls, reward safe distance
+        - Centering: use left/right lidar at ±90 degrees to keep car centered
+        - Smoothness: penalize excessive steering and oscillations
         """
-        # Progress reward - use centerline progress if waypoints available, else x-coordinate
-        if self.use_centerline_progress:
-            x = obs['poses_x'][0]
-            y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
-            current_progress = self._compute_centerline_progress(x, y)
-        else:
-            current_progress = obs['poses_x'][0]
-        
-        # Only reward forward progress (positive delta)
-        progress_delta = current_progress - self.prev_progress
-        # Handle wrap-around for closed-loop tracks (if progress decreases significantly, assume new lap)
-        if (progress_delta < 0 and self.use_centerline_progress and 
-            self.waypoint_distances is not None and len(self.waypoint_distances) > 0):
-            # If progress decreases by more than half the track length, likely completed a lap
-            if abs(progress_delta) > self.waypoint_distances[-1] * 0.5:
-                # Likely completed a lap, add total track length
-                progress_delta += self.waypoint_distances[-1]
-        
-        progress_reward = max(0.0, progress_delta) * 40.0  # Only reward forward progress (same weight)
-        self.prev_progress = current_progress
-        
-        # Speed reward
-        speed = obs['linear_vels_x'][0]
-        speed_reward = speed * 0.5
-        
-        # Safety reward - encourage maintaining distance from walls
-        # Thresholds are proportional to track width for different track sizes
         scan = obs['scans'][0]
-        min_distance = np.min(scan)
-        safety_reward = 0.0
         
-        # Scale thresholds with track width (for 3m track: 1.5, 0.8, 0.5, 0.2)
-        # For 1m track: 0.5, 0.27, 0.17, 0.1
-        generous_threshold = 0.5 * self.track_width
-        approaching_threshold = 0.27 * self.track_width
-        close_threshold = 0.17 * self.track_width
-        very_close_threshold = 0.1  # Minimum safety threshold (0.1m regardless of track width)
+        x = obs['poses_x'][0]
+        y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
         
-        if min_distance > generous_threshold:
-            # Small bonus for maintaining generous clearance
-            safety_reward = 0.2
-        elif min_distance < very_close_threshold:
-            # Reduced penalty for very close proximity (< 0.1m)
-            safety_reward = -1.0  # Reduced from -2.0
-        elif min_distance < close_threshold:
-            # Reduced penalty for being close
-            safety_reward = -0.3  # Reduced from -0.5
-        elif min_distance < approaching_threshold:
-            # Very small penalty when approaching walls
-            safety_reward = -0.05  # Reduced from -0.1
+        if self.use_centerline_progress and hasattr(self, 'prev_x') and hasattr(self, 'prev_y'):
+            dx = x - self.prev_x
+            dy = y - self.prev_y
+            distance_traveled = np.sqrt(dx*dx + dy*dy)
+            progress_delta = distance_traveled
+            current_progress = None
+        else:
+            if self.use_centerline_progress:
+                current_progress = self._compute_centerline_progress(x, y)
+                progress_delta = current_progress - self.prev_progress
+            else:
+                current_progress = x
+                progress_delta = current_progress - self.prev_progress
+            
+            if (progress_delta < 0 and self.use_centerline_progress and 
+                self.waypoint_distances is not None and len(self.waypoint_distances) > 0):
+                track_length = self.waypoint_distances[-1]
+                if abs(progress_delta) > track_length * 0.5:
+                    progress_delta = 0.0
         
-        # Centering: use lidar readings at ±90 degrees (perpendicular to car)
-        # This gives a direct measure of distance to walls on left and right sides
-        # Use mean of small window around ±90 degrees for robustness
+        self.prev_x = x
+        self.prev_y = y
+        
+        if current_progress is not None:
+            self.prev_progress = current_progress
+        
+        max_progress_per_step = 0.05
+        if abs(progress_delta) > max_progress_per_step:
+            progress_delta = 0.0
+        elif progress_delta < 0.0:
+            progress_delta = 0.0
+        
+        progress_reward = progress_delta * 15.0
+        
+        speed = obs['linear_vels_x'][0]
+        speed_reward = speed * 0.625
+        
+        min_distance = np.min(scan) * self.max_range
+        safety_threshold = 0.2
+        
+        if min_distance < safety_threshold:
+            safety_reward = -2.0 * (1.0 - min_distance / safety_threshold)
+        else:
+            safety_reward = 2.0 * min(1.0, (min_distance - safety_threshold) / 0.5)
+        
+        x = obs['poses_x'][0]
+        y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
+        
         left_scan_window = scan[self.left_90_idx_start:self.left_90_idx_end+1]
         right_scan_window = scan[self.right_90_idx_start:self.right_90_idx_end+1]
-        left_distance = float(np.mean(left_scan_window)) * self.max_range  # Convert from normalized to meters
-        right_distance = float(np.mean(right_scan_window)) * self.max_range  # Convert from normalized to meters
+        left_wall_distance = float(np.mean(left_scan_window)) * self.max_range
+        right_wall_distance = float(np.mean(right_scan_window)) * self.max_range
         
-        # Calculate lateral deviation: difference in distances indicates how off-center we are
-        # If left_distance > right_distance, car is too far right (positive deviation)
-        # If right_distance > left_distance, car is too far left (negative deviation)
-        distance_diff = abs(left_distance - right_distance)
+        centerline_distance = 0.0
+        if self.use_centerline_progress and self.waypoints is not None:
+            centerline_distance = self._compute_distance_to_centerline(x, y)
         
-        # Estimate lateral deviation from center
-        # For a centered car on a track, left and right distances should be roughly equal
-        # The difference directly correlates to lateral position
-        # Use average distance as reference to normalize
-        avg_distance = (left_distance + right_distance) / 2.0
+        avg_wall_distance = (left_wall_distance + right_wall_distance) / 2.0
         
-        if avg_distance > 0.1:  # Avoid division by very small numbers
-            # Normalized asymmetry: 0 = perfectly centered, 1 = very off-center
-            normalized_asymmetry = distance_diff / avg_distance
-            # Convert to estimated lateral deviation in meters
-            # For small angles, distance_diff ≈ 2 * lateral_deviation
-            # Use less conservative estimate for more aggressive centering
-            estimated_deviation = distance_diff / 2.0  # Direct estimate, more accurate
+        if avg_wall_distance > 0.1:
+            wall_distance_diff = abs(left_wall_distance - right_wall_distance)
+            normalized_asymmetry = wall_distance_diff / avg_wall_distance
+            
+            lidar_center_reward = 2.0 * (1.0 - normalized_asymmetry) ** 2
+            
+            if self.use_centerline_progress:
+                estimated_track_width = avg_wall_distance * 2.0
+                if estimated_track_width > 0.5:
+                    centerline_normalized = min(centerline_distance / (estimated_track_width / 2.0), 1.0)
+                    centerline_center_reward = 2.0 * (1.0 - centerline_normalized) ** 2
+                else:
+                    centerline_center_reward = 0.0
+            else:
+                centerline_center_reward = 0.0
+            
+            center_reward = (lidar_center_reward + centerline_center_reward) / 2.0 if self.use_centerline_progress else lidar_center_reward
         else:
-            # Too close to walls, assume max deviation
-            estimated_deviation = self.track_width
+            center_reward = 0.0
         
-        # Aggressive centering: narrow threshold, large rewards/penalties
-        center_threshold_tight = self.center_threshold * 0.75  # 15% of track width (very tight)
+        center_reward_scaled = center_reward * 0.25
+        center_reward_max_magnitude = 0.5
         
-        if estimated_deviation <= center_threshold_tight:
-            # Within tight threshold - large reward for staying precisely centered
-            # Exponential reward: much higher reward when perfectly centered
-            normalized_centering = 1.0 - (estimated_deviation / center_threshold_tight)
-            center_reward = 3.0 * (normalized_centering ** 2)  # Quadratic: max +3.0 when perfectly centered
-        else:
-            # Outside threshold - small penalty that increases with deviation
-            excess_deviation = estimated_deviation - center_threshold_tight
-            # Much smaller penalty scale
-            penalty_scale = 0.5  # Reduced penalty multiplier (was 5.0)
-            # Cap the penalty to prevent huge negatives
-            center_reward = -penalty_scale * min((excess_deviation / self.track_width) ** 1.5, 1.0)  # Capped penalty
-        
-        # Smoothness: penalize excessive wiggling/oscillation while allowing necessary turns
         steer = float(action[0]) if action.ndim == 1 else float(action[0][0])
         steer_change = abs(steer - self.prev_steer)
         
-        # Small penalty for steering magnitude - only penalize very large angles
-        # Allow normal steering (0-0.2 rad) without penalty, penalize only larger angles
-        steer_magnitude_penalty = -0.1 * max(0.0, abs(steer) - 0.2)  # Only penalize if > 0.2 rad
+        steer_magnitude = abs(steer)
+        max_steering_angle = 0.4189
+        turning_penalty = -0.5 * (steer_magnitude / max_steering_angle) ** 2
         
-        # Moderate penalty for rapid steering changes - but allow gradual changes
-        steer_change_penalty = -0.15 * max(0.0, steer_change - 0.1)  # Only penalize if change > 0.1 rad
-        
-        # Detect oscillations: penalize rapid direction changes (steering sign flips)
-        # Only penalize if the change is rapid AND significant
+        steer_magnitude_penalty = -0.05 * max(0.0, abs(steer) - 0.05)
+        steer_change_penalty = -0.05 * max(0.0, steer_change - 0.01)
         oscillation_penalty = 0.0
-        if abs(self.prev_steer) > 0.1 and abs(steer) > 0.1:  # Both are significant
-            # Check if steering direction changed rapidly (sign flip with large change)
-            if ((self.prev_steer > 0 and steer < 0) or (self.prev_steer < 0 and steer > 0)) and steer_change > 0.15:
-                # Rapid oscillation detected - moderate penalty
-                oscillation_penalty = -0.8
-            # Also penalize zigzag patterns if they're rapid
-            elif abs(self.prev_prev_steer) > 0.1 and steer_change > 0.15:
-                # Check for zigzag pattern: left -> right -> left or right -> left -> right
-                if ((self.prev_prev_steer > 0 and self.prev_steer < 0 and steer > 0) or
-                    (self.prev_prev_steer < 0 and self.prev_steer > 0 and steer < 0)):
-                    oscillation_penalty = -0.5  # Penalty for zigzag pattern
+        
+        if abs(self.prev_steer) > 0.02 and abs(steer) > 0.02:
+            if ((self.prev_steer > 0 and steer < 0) or (self.prev_steer < 0 and steer > 0)):
+                oscillation_penalty = -0.2 * min(steer_change / 0.4, 2.0)
+        
+        if abs(self.prev_prev_steer) > 0.02 and abs(self.prev_steer) > 0.02 and abs(steer) > 0.02:
+            if ((self.prev_prev_steer > 0 and self.prev_steer < 0 and steer > 0) or
+                (self.prev_prev_steer < 0 and self.prev_steer > 0 and steer < 0)):
+                oscillation_penalty = -0.2
         
         smooth_penalty = steer_magnitude_penalty + steer_change_penalty + oscillation_penalty
         
-        # Update steering history
         self.prev_prev_steer = self.prev_steer
         self.prev_steer = steer
         
-        # Scale centering reward to use full range [-0.025, 0.025]
-        # Map: +3.0 (perfectly centered) -> +0.025, -0.5 (max penalty) -> -0.025
-        if center_reward >= 0:
-            # Positive rewards: scale from [0, 3.0] to [0, 0.025]
-            center_reward_scaled = center_reward * (0.025 / 3.0)
-        else:
-            # Negative penalties: scale from [-0.5, 0] to [-0.025, 0]
-            center_reward_scaled = center_reward * (0.025 / 0.5)
-        center_reward_scaled = np.clip(center_reward_scaled, -0.025, 0.025)
-        
-        total_reward = progress_reward + speed_reward + safety_reward + center_reward_scaled + smooth_penalty
-        
-        # Store reward components for logging (show original center_reward for debugging)
+        total_reward = progress_reward + speed_reward + safety_reward + center_reward_scaled + turning_penalty + smooth_penalty
         reward_components = {
             'progress': progress_reward,
             'speed': speed_reward,
             'safety': safety_reward,
-            'center': center_reward_scaled,  # Scaled down by factor of 5
-            'center_original': center_reward,  # Keep original for reference
+            'center': center_reward_scaled,
+            'center_original': center_reward,
+            'turning': turning_penalty,
             'smooth': smooth_penalty,
             'total': total_reward
         }

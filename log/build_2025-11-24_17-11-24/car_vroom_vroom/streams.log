@@ -1,0 +1,25 @@
+[0.279s] Invoking command in '/home/contranickted/sim_ws/src/car_vroom_vroom': PYTHONPATH=/home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py egg_info --egg-base build/car_vroom_vroom build --build-base /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/build install --record /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/install.log --single-version-externally-managed install_data
+[0.374s] running egg_info
+[0.374s] writing build/car_vroom_vroom/car_vroom_vroom.egg-info/PKG-INFO
+[0.374s] writing dependency_links to build/car_vroom_vroom/car_vroom_vroom.egg-info/dependency_links.txt
+[0.374s] writing entry points to build/car_vroom_vroom/car_vroom_vroom.egg-info/entry_points.txt
+[0.374s] writing requirements to build/car_vroom_vroom/car_vroom_vroom.egg-info/requires.txt
+[0.374s] writing top-level names to build/car_vroom_vroom/car_vroom_vroom.egg-info/top_level.txt
+[0.390s] reading manifest file 'build/car_vroom_vroom/car_vroom_vroom.egg-info/SOURCES.txt'
+[0.390s] writing manifest file 'build/car_vroom_vroom/car_vroom_vroom.egg-info/SOURCES.txt'
+[0.390s] running build
+[0.390s] running build_py
+[0.390s] copying car_vroom_vroom/env_wrapper.py -> /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/build/lib/car_vroom_vroom
+[0.390s] running install
+[0.391s] running install_lib
+[0.391s] copying /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/build/lib/car_vroom_vroom/env_wrapper.py -> /home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages/car_vroom_vroom
+[0.391s] byte-compiling /home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages/car_vroom_vroom/env_wrapper.py to env_wrapper.cpython-38.pyc
+[0.393s] running install_data
+[0.393s] running install_egg_info
+[0.394s] removing '/home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages/car_vroom_vroom-0.0.0-py3.8.egg-info' (and everything under it)
+[0.394s] Copying build/car_vroom_vroom/car_vroom_vroom.egg-info to /home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages/car_vroom_vroom-0.0.0-py3.8.egg-info
+[0.394s] running install_scripts
+[0.402s] Installing ml_inference script to /home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/car_vroom_vroom
+[0.402s] Installing ml_train script to /home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/car_vroom_vroom
+[0.402s] writing list of installed files to '/home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/install.log'
+[0.411s] Invoked command in '/home/contranickted/sim_ws/src/car_vroom_vroom' returned '0': PYTHONPATH=/home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/home/contranickted/sim_ws/src/car_vroom_vroom/install/car_vroom_vroom/lib/python3.8/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py egg_info --egg-base build/car_vroom_vroom build --build-base /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/build install --record /home/contranickted/sim_ws/src/car_vroom_vroom/build/car_vroom_vroom/install.log --single-version-externally-managed install_data
