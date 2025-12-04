@@ -1,5 +1,16 @@
 """
 Wrapper for F1Tenth Gym environment to work with RL algorithms.
+
+This module provides a Gym-compatible wrapper around the F1Tenth racing simulator
+that implements reward shaping, observation normalization, and episode management
+for reinforcement learning training.
+
+Key Features:
+- Normalizes lidar observations to [0, 1] range for neural network input
+- Implements multi-component reward function (progress, speed, safety, centering, smoothness)
+- Supports centerline waypoint tracking for accurate progress measurement
+- Handles crash detection and episode termination
+- Manages episode timing and statistics
 """
 import gym
 import numpy as np
@@ -9,11 +20,24 @@ from typing import Dict, Any, Tuple, Optional
 
 class F1TenthEnvWrapper(gym.Env):
     """
-    Wrapper for F1Tenth gym environment that provides:
-    - Proper observation and action spaces
-    - Reward shaping for training
-    - State normalization
-    - Episode termination on time limit (default 5 mins)
+    Gym-compatible wrapper for F1Tenth racing environment.
+    
+    Wraps the F1Tenth gym environment to provide:
+    - Standardized observation/action spaces for RL algorithms
+    - Reward shaping with multiple components (progress, speed, safety, centering, smoothness)
+    - Lidar observation normalization to [0, 1] range
+    - Episode termination on crash or time limit
+    - Centerline waypoint support for accurate progress tracking
+    - Crash detection using environment signals and lidar distance
+    
+    Observation Space:
+        - Normalized lidar scan: Box(shape=(1080,), low=0.0, high=1.0)
+        - Represents distances to walls/obstacles in all directions
+    
+    Action Space:
+        - Box(shape=(2,), low=[-0.4189, min_speed], high=[0.4189, max_speed])
+        - [steering_angle (radians), speed (m/s)]
+        - Steering range: ±24 degrees (±0.4189 radians)
     """
     
     def __init__(self, map_path: str, map_ext: str = '.png', num_agents: int = 1, waypoints_path: Optional[str] = None, max_episode_seconds: float = 300.0, sim_dt: float = 0.01, max_speed: float = 5.0, min_speed: float = 0.0, track_width: float = 3.0):
@@ -115,8 +139,24 @@ class F1TenthEnvWrapper(gym.Env):
         self.episode_reward = 0.0
         self.episode_start_time = 0.0
     
-    def _load_waypoints(self, waypoints_path: str):
-        """Load centerline waypoints from CSV file."""
+    def _load_waypoints(self, waypoints_path: str) -> None:
+        """
+        Load centerline waypoints from CSV file.
+        
+        Expected CSV format:
+        - First row: header (skipped)
+        - Subsequent rows: x_m, y_m (meters)
+        - Comments starting with '#' are ignored
+        
+        After loading, computes cumulative distances along the waypoint path
+        for progress tracking.
+        
+        Args:
+            waypoints_path: Path to CSV file containing waypoint coordinates
+        
+        Raises:
+            Prints warning and disables waypoint tracking if loading fails
+        """
         try:
             # Read CSV file, skip header if present
             data = np.loadtxt(waypoints_path, delimiter=',', skiprows=1, comments='#')
@@ -142,10 +182,24 @@ class F1TenthEnvWrapper(gym.Env):
     def _compute_centerline_progress(self, x: float, y: float) -> float:
         """
         Compute progress along centerline by finding the closest segment and interpolating.
-        This is more stable than just using the closest waypoint.
+        
+        Projects the car's position onto the nearest centerline segment and interpolates
+        the progress value. This is more stable than using just the closest waypoint,
+        especially when waypoints are sparse.
+        
+        Algorithm:
+        1. Find closest waypoint to car position
+        2. Check two adjacent segments (prev->closest, closest->next)
+        3. Project car onto each segment
+        4. Use segment with minimum distance to car
+        5. Interpolate progress along that segment
+        
+        Args:
+            x: Car x-coordinate in meters
+            y: Car y-coordinate in meters
         
         Returns:
-            Cumulative distance along centerline (or x-coordinate if no waypoints)
+            Cumulative distance along centerline in meters, or x-coordinate if no waypoints
         """
         if self.waypoints is None or len(self.waypoints) < 2:
             # Fallback to x-coordinate if no waypoints
@@ -204,10 +258,24 @@ class F1TenthEnvWrapper(gym.Env):
     def _compute_distance_to_centerline(self, x: float, y: float) -> float:
         """
         Compute perpendicular distance from car to centerline.
-        Returns positive distance in meters (0 = on centerline, positive = off centerline).
+        
+        Finds the minimum perpendicular distance from the car's position to any
+        centerline segment. Used for centering reward calculation.
+        
+        Algorithm:
+        1. Find closest waypoint
+        2. Check adjacent segments
+        3. Project car position onto each segment
+        4. Compute perpendicular distance
+        5. Return minimum distance
+        
+        Args:
+            x: Car x-coordinate in meters
+            y: Car y-coordinate in meters
         
         Returns:
-            Distance from car to centerline in meters, or 0.0 if no waypoints available
+            Perpendicular distance in meters (0 = on centerline, positive = off centerline).
+            Returns 0.0 if no waypoints available.
         """
         if self.waypoints is None or len(self.waypoints) < 2:
             return 0.0
@@ -257,7 +325,20 @@ class F1TenthEnvWrapper(gym.Env):
         return float(min_dist)
         
     def reset(self, poses: Optional[np.ndarray] = None) -> np.ndarray:
-        """Reset the environment."""
+        """
+        Reset the environment to initial state.
+        
+        Resets the F1Tenth simulator, initializes episode tracking variables,
+        and returns the initial normalized observation.
+        
+        Args:
+            poses: Optional initial pose array [[x, y, theta]]. If None, uses
+                   environment's default starting position.
+        
+        Returns:
+            Normalized lidar observation as numpy array (shape: (scan_beams,))
+            with values in [0, 1] range.
+        """
         if poses is None:
             # Use the environment's default starting position if available
             # This is typically x=-1.0, y=0.0, theta=0.0 for Spielberg map
@@ -302,7 +383,39 @@ class F1TenthEnvWrapper(gym.Env):
         return normalized_obs
     
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
-        """Take a step in the environment."""
+        """
+        Execute one step in the environment.
+        
+        Takes an action (steering, speed), executes it in the simulator,
+        computes shaped reward, detects crashes, and returns observation/reward/done/info.
+        
+        Crash Detection:
+        - Checks if environment's done flag is True AND
+        - Either original_reward < 0 (environment collision signal) OR
+        - Minimum lidar distance < 0.3 meters (very close to obstacle)
+        
+        Episode Termination:
+        - Crash detected (large penalty: -35,000)
+        - Time limit reached (5 minutes default)
+        
+        Args:
+            action: Array [steering_angle, speed]
+                   - steering_angle: radians, clipped to [-0.4189, 0.4189]
+                   - speed: m/s, clipped to [min_speed, max_speed]
+        
+        Returns:
+            Tuple of:
+            - observation: Normalized lidar scan (shape: (scan_beams,), dtype: float32)
+            - reward: Shaped reward (sum of all reward components)
+            - done: True if episode ended (crash or time limit)
+            - info: Dictionary containing:
+                - reward_components: Per-step reward breakdown
+                - episode_reward_components: Cumulative episode reward breakdown
+                - episode_reward: Total episode reward
+                - episode_duration: Episode duration in seconds
+                - crashed: Boolean indicating if episode ended in crash
+                - time_limit_reached: Boolean indicating if time limit was reached
+        """
         if hasattr(self, '_episode_done') and self._episode_done:
             return self._last_obs, 0.0, True, self._last_info
         
@@ -318,11 +431,13 @@ class F1TenthEnvWrapper(gym.Env):
         
         shaped_reward, reward_components = self._compute_reward(original_reward, obs, done, info, action)
         
+        # Crash detection: Check if car collided with wall/obstacle
         crash_penalty = 0.0
-        min_distance = np.min(obs['scans'][0])
+        min_distance = np.min(obs['scans'][0])  # Raw lidar distance in meters
+        # Crash if: episode done AND (negative reward OR very close to obstacle)
         crashed = bool(done and (original_reward < 0 or min_distance < 0.3))
         if crashed:
-            crash_penalty = -35000.0
+            crash_penalty = -35000.0  # Large penalty for crashing
             shaped_reward += crash_penalty
             reward_components['crash'] = crash_penalty
             reward_components['total'] = shaped_reward
@@ -378,24 +493,71 @@ class F1TenthEnvWrapper(gym.Env):
         return normalized_obs, shaped_reward, final_done, info
     
     def _normalize_obs(self, scan: np.ndarray) -> np.ndarray:
-        """Normalize lidar scan to [0, 1] range."""
+        """
+        Normalize lidar scan to [0, 1] range.
+        
+        Divides raw lidar distances (0-30m) by max_range (30m) and clips to [0, 1].
+        This normalization is important for neural network training stability.
+        
+        Args:
+            scan: Raw lidar scan array in meters (0-30m range)
+        
+        Returns:
+            Normalized scan array with values in [0, 1] range, dtype float32
+        """
         normalized = np.clip(scan / self.max_range, 0.0, 1.0)
         return normalized.astype(np.float32)
     
-    def _compute_reward(self, original_reward: float, obs: Dict, done: bool, info: Dict, action: np.ndarray) -> float:
+    def _compute_reward(self, original_reward: float, obs: Dict, done: bool, info: Dict, action: np.ndarray) -> Tuple[float, Dict[str, float]]:
         """
-        Reward components (no hard-coded track widths):
-        - Progress: forward movement reward
-        - Speed: reward for maintaining speed
-        - Safety: penalize being closer than 0.2m to walls, reward safe distance
-        - Centering: use left/right lidar at ±90 degrees to keep car centered
-        - Smoothness: penalize excessive steering and oscillations
+        Compute shaped reward with multiple components.
+        
+        Combines several reward components to guide the agent toward desired behavior:
+        - Progress: Rewards forward movement (primary driver)
+        - Speed: Encourages maintaining forward velocity
+        - Safety: Penalizes being too close to walls, rewards safe distance
+        - Centering: Keeps car in track center using lidar asymmetry and waypoints
+        - Turning: Small penalty for turning (allows necessary turns)
+        - Smoothness: Penalizes erratic steering and oscillations
+        
+        Reward Component Ratios (target):
+        - Progress: 3 parts (multiplier: 15.0 per meter)
+        - Safety: 2 parts (penalty: -2.0 if <0.2m, reward: +2.0 if safe)
+        - Speed: 0.5 parts (multiplier: 0.625 per m/s)
+        - Center: 0.5 parts (scaled to max 0.5)
+        - Turning: 0.5 parts (max penalty: -0.5)
+        - Smooth: 0.5 parts (various penalties)
+        
+        Args:
+            original_reward: Original reward from F1Tenth environment (not used)
+            obs: Observation dictionary containing:
+                - scans: Lidar scan array
+                - poses_x, poses_y: Car position
+                - linear_vels_x: Forward velocity
+            done: Whether episode is done (from environment)
+            info: Info dictionary from environment
+            action: Action array [steering_angle, speed]
+        
+        Returns:
+            Tuple of:
+            - total_reward: Sum of all reward components
+            - reward_components: Dictionary with individual component values:
+                - progress: Forward movement reward
+                - speed: Speed reward
+                - safety: Safety reward/penalty
+                - center: Centering reward (scaled)
+                - center_original: Centering reward (before scaling)
+                - turning: Turning penalty
+                - smooth: Smoothness penalty
+                - total: Total reward (same as first return value)
         """
-        scan = obs['scans'][0]
+        scan = obs['scans'][0]  # Raw lidar scan (0-30m range)
         
         x = obs['poses_x'][0]
         y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
         
+        # Progress reward: Calculate forward movement
+        # Method 1 (preferred): Euclidean distance traveled (if waypoints available)
         if self.use_centerline_progress and hasattr(self, 'prev_x') and hasattr(self, 'prev_y'):
             dx = x - self.prev_x
             dy = y - self.prev_y
@@ -403,6 +565,7 @@ class F1TenthEnvWrapper(gym.Env):
             progress_delta = distance_traveled
             current_progress = None
         else:
+            # Method 2: Centerline progress or x-coordinate
             if self.use_centerline_progress:
                 current_progress = self._compute_centerline_progress(x, y)
                 progress_delta = current_progress - self.prev_progress
@@ -410,57 +573,68 @@ class F1TenthEnvWrapper(gym.Env):
                 current_progress = x
                 progress_delta = current_progress - self.prev_progress
             
+            # Handle wrap-around (if progress jumps backward by >50% of track)
             if (progress_delta < 0 and self.use_centerline_progress and 
                 self.waypoint_distances is not None and len(self.waypoint_distances) > 0):
                 track_length = self.waypoint_distances[-1]
                 if abs(progress_delta) > track_length * 0.5:
                     progress_delta = 0.0
         
+        # Update previous position
         self.prev_x = x
         self.prev_y = y
         
         if current_progress is not None:
             self.prev_progress = current_progress
         
-        max_progress_per_step = 0.05
+        # Safety checks: filter out teleports/resets and backward movement
+        max_progress_per_step = 0.05  # Maximum reasonable progress per step (5cm)
         if abs(progress_delta) > max_progress_per_step:
-            progress_delta = 0.0
+            progress_delta = 0.0  # Likely a reset/teleport
         elif progress_delta < 0.0:
-            progress_delta = 0.0
+            progress_delta = 0.0  # No reward for going backward
         
-        progress_reward = progress_delta * 15.0
+        progress_reward = progress_delta * 15.0  # 15.0 per meter (ratio: 3)
         
+        # Speed reward: Encourage forward velocity
         speed = obs['linear_vels_x'][0]
-        speed_reward = speed * 0.625
+        speed_reward = speed * 0.625  # 0.625 per m/s (ratio: 0.5)
         
-        min_distance = np.min(scan) * self.max_range
-        safety_threshold = 0.2
+        # Safety reward: Penalize being too close to walls, reward safe distance
+        min_distance = np.min(scan) * self.max_range  # Convert normalized to meters
+        safety_threshold = 0.2  # 20cm threshold
         
         if min_distance < safety_threshold:
+            # Penalty increases as distance decreases (max: -2.0 at 0m)
             safety_reward = -2.0 * (1.0 - min_distance / safety_threshold)
         else:
+            # Reward for maintaining safe distance (0.2-0.7m range, max: +2.0)
             safety_reward = 2.0 * min(1.0, (min_distance - safety_threshold) / 0.5)
         
+        # Centering reward: Keep car in track center
         x = obs['poses_x'][0]
         y = obs['poses_y'][0] if 'poses_y' in obs else 0.0
         
+        # Get lidar readings at ±90 degrees (left and right sides)
         left_scan_window = scan[self.left_90_idx_start:self.left_90_idx_end+1]
         right_scan_window = scan[self.right_90_idx_start:self.right_90_idx_end+1]
         left_wall_distance = float(np.mean(left_scan_window)) * self.max_range
         right_wall_distance = float(np.mean(right_scan_window)) * self.max_range
         
+        # Compute distance to centerline if waypoints available
         centerline_distance = 0.0
         if self.use_centerline_progress and self.waypoints is not None:
             centerline_distance = self._compute_distance_to_centerline(x, y)
         
         avg_wall_distance = (left_wall_distance + right_wall_distance) / 2.0
         
-        if avg_wall_distance > 0.1:
+        if avg_wall_distance > 0.1:  # Only compute if walls are detected
+            # Lidar-based centering: reward symmetric wall distances
             wall_distance_diff = abs(left_wall_distance - right_wall_distance)
             normalized_asymmetry = wall_distance_diff / avg_wall_distance
+            lidar_center_reward = 2.0 * (1.0 - normalized_asymmetry) ** 2  # Max +2.0 when perfectly centered
             
-            lidar_center_reward = 2.0 * (1.0 - normalized_asymmetry) ** 2
-            
+            # Waypoint-based centering: reward being on centerline
             if self.use_centerline_progress:
                 estimated_track_width = avg_wall_distance * 2.0
                 if estimated_track_width > 0.5:
@@ -471,28 +645,39 @@ class F1TenthEnvWrapper(gym.Env):
             else:
                 centerline_center_reward = 0.0
             
+            # Combine both methods if waypoints available, else use lidar only
             center_reward = (lidar_center_reward + centerline_center_reward) / 2.0 if self.use_centerline_progress else lidar_center_reward
         else:
             center_reward = 0.0
         
-        center_reward_scaled = center_reward * 0.25
+        # Scale centering reward to target ratio (0.5)
+        center_reward_scaled = center_reward * 0.25  # Scale to max +0.5
         center_reward_max_magnitude = 0.5
         
+        # Smoothness penalties: Encourage smooth, predictable driving
         steer = float(action[0]) if action.ndim == 1 else float(action[0][0])
         steer_change = abs(steer - self.prev_steer)
         
+        # Turning penalty: Small quadratic penalty for turning (allows necessary turns)
         steer_magnitude = abs(steer)
-        max_steering_angle = 0.4189
-        turning_penalty = -0.5 * (steer_magnitude / max_steering_angle) ** 2
+        max_steering_angle = 0.4189  # ±24 degrees
+        turning_penalty = -0.5 * (steer_magnitude / max_steering_angle) ** 2  # Max -0.5 at full steering
         
+        # Steering magnitude penalty: Penalize large steering angles
         steer_magnitude_penalty = -0.05 * max(0.0, abs(steer) - 0.05)
+        
+        # Steering change penalty: Penalize large steering changes
         steer_change_penalty = -0.05 * max(0.0, steer_change - 0.01)
+        
+        # Oscillation detection: Detect zigzag patterns (left-right-left or right-left-right)
         oscillation_penalty = 0.0
         
+        # Detect sign changes in steering (oscillation)
         if abs(self.prev_steer) > 0.02 and abs(steer) > 0.02:
             if ((self.prev_steer > 0 and steer < 0) or (self.prev_steer < 0 and steer > 0)):
                 oscillation_penalty = -0.2 * min(steer_change / 0.4, 2.0)
         
+        # Detect three-step zigzag pattern
         if abs(self.prev_prev_steer) > 0.02 and abs(self.prev_steer) > 0.02 and abs(steer) > 0.02:
             if ((self.prev_prev_steer > 0 and self.prev_steer < 0 and steer > 0) or
                 (self.prev_prev_steer < 0 and self.prev_steer > 0 and steer < 0)):
@@ -518,10 +703,22 @@ class F1TenthEnvWrapper(gym.Env):
         return total_reward, reward_components
     
     def render(self, mode='human'):
-        """Render the environment."""
+        """
+        Render the environment visualization.
+        
+        Args:
+            mode: Rendering mode ('human' for display, 'rgb_array' for image)
+        
+        Returns:
+            Rendered frame (if mode='rgb_array') or None
+        """
         return self.env.render(mode=mode)
     
     def close(self):
-        """Close the environment."""
+        """
+        Close the environment and clean up resources.
+        
+        Should be called when done with the environment to free resources.
+        """
         self.env.close()
 
