@@ -154,10 +154,10 @@ class MLInferenceNode(Node):
             drive_msg.header.stamp = self.get_clock().now().to_msg()
             drive_msg.header.frame_id = 'base_link'
             drive_msg.drive.speed = speed
-            drive_msg.drive.steering_angle = steering_angle
+            drive_msg.drive.steering_angle = -steering_angle
             
             # Log what we're publishing
-            self.get_logger().info(f"Publishing drive: speed={speed:.2f} m/s, steer={steering_angle:.3f} rad")
+            self.get_logger().info(f"Publishing drive: speed={speed:.2f} m/s, steer={-steering_angle:.3f} rad")
             
             self.drive_pub.publish(drive_msg)
             
