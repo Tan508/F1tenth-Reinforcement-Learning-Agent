@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'ml_train = car_vroom_vroom.ml_train:main',
             'ml_inference = car_vroom_vroom.ml_inference:main',
+            'safety_node = car_vroom_vroom.safety_node:main',
         ],
     },
 )
