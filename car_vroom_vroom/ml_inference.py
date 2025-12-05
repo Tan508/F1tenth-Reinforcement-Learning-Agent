@@ -26,7 +26,7 @@ class MLInferenceNode(Node):
         self.declare_parameter('model_path', '')
         self.declare_parameter('scan_topic', '/scan')
         self.declare_parameter('odom_topic', '/ego_racecar/odom')
-        self.declare_parameter('drive_topic', '/drive')
+        self.declare_parameter('drive_topic', 'gf_to_aeb')
         self.declare_parameter('max_range', 30.0)
         self.declare_parameter('device', 'auto')
         self.declare_parameter('min_speed', 0.5)
