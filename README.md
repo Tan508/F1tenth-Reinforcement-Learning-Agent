@@ -1,4 +1,4 @@
-# 2025W CPEN391 GA6 - Model-Free Reinforcement Learning Agent for F1Tenth Autonomous Driving
+# Model-Free Reinforcement Learning Agent for F1Tenth Autonomous Driving
 
 This is a reinforcement learning project for training an autonomous F1Tenth car. The agent learns to navigate race tracks using LiDAR sensor data to output steering and speed commands.
 
